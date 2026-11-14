@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+.env
+.env.*
+!.env.example
+secrets/
+
+sca/lib/
+sca/target/
+
+*.db
+*.sqlite
+*.sqlite3
