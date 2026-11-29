@@ -1,0 +1,10 @@
+rules:
+  - id: hardcoded-password
+    languages: [python]
+    severity: ERROR
+    message: "Секрет записан прямо в коде в переменной $VAR"
+    patterns:
+      - pattern: $VAR = "..."
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: '(?i)^(?:[a-z0-9]+_)*(?:password|passwd|secret|api_key|token)$'
