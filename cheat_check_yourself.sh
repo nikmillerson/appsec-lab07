@@ -1,92 +1,96 @@
 #!/usr/bin/env bash
+# Пункт 15: повторный запуск, без перезаписи отчётов из предыдущих пунктов.
 set -euo pipefail
+cd "$(dirname -- "$0")"
+root=$PWD
+fail() { printf 'Стоп: %s\n' "$*" >&2; exit 1; }
+for tool in docker curl semgrep checkov dependency-check mvn python3; do
+  command -v "$tool" >/dev/null || fail "не найдена команда $tool"
+done
+compose=(docker compose -p lab07-repo-selfcheck15 -f "$root/docker-compose.yml")
+docker compose version
+db="$HOME/.cache/appsec-lab07/dependency-check-13.0.0"
+suppression=${LAB07_SUPPRESSION:-sca/suppressions.xml}
+generator=sca/generate_unified_report.fixed.sh
+[[ -r $generator ]] || generator=sca/generate_unified_report.sh
+for file in "$generator" "$db/odc.mv.db" "$suppression" sca/pom.xml sast/{custom-rules,semgrep-rules}.yml; do
+  [[ -s $file ]] || fail "нет файла $file. Для исключения из п. 11 можно указать LAB07_SUPPRESSION=путь/к/файлу.xml"
+done
+compgen -G 'sca/lib/*.jar' >/dev/null || fail 'нет JAR в sca/lib (пункт 6)'
+"${compose[@]}" config --format json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["services"]["vulnerable-app"]
+ports = s.get("ports", [])
+if s.get("container_name") or s.get("network_mode") == "host":
+    sys.exit("Для отдельного проекта нужен сервис без container_name и без host-сети.")
+if not ports or any(p.get("host_ip") != "127.0.0.1" for p in ports) or not any(
+    str(p.get("published")) == "8080" and str(p.get("target")) == "8080" for p in ports
+):
+    sys.exit("В docker-compose.yml укажи у vulnerable-app ports: [\"127.0.0.1:8080:8080\"].")
+'
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-echo "=== lab07: SAST + SCA for vulnerable-app ==="
+mkdir -p selfcheck-15
+run=$(mktemp -d "$root/selfcheck-15/run.XXXXXX")
+mkdir -p "$run/sast" "$run/sca/dependency-check-report"
+printf 'Результаты этого запуска: %s\n' "$run"
 
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || { echo "ERROR: '$1' not found in PATH"; exit 1; }
-}
+"${compose[@]}" up -d --build --wait --wait-timeout 90 vulnerable-app
+"${compose[@]}" ps vulnerable-app
+curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8080/
+printf '\n'
+"${compose[@]}" stop vulnerable-app
 
-need_cmd docker
-if ! command -v docker-compose >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
-  echo "ERROR: neither 'docker-compose' nor 'docker compose' found"
-  exit 1
+semgrep scan --config sast/semgrep-rules.yml --config sast/custom-rules.yml \
+  --include 'vulnerable-app/**' --exclude 'selfcheck-15/**' \
+  --json --output "$run/sast/semgrep-report.json" .
+checkov --framework dockerfile --file vulnerable-app/Dockerfile --output json \
+  > "$run/sast/checkov-report.json"
+
+dependency-check --project lab07-vulnerable-app \
+  --scan vulnerable-app --scan sca/lib --enableExperimental --disableOssIndex \
+  --data "$db" --noupdate --suppression "$suppression" --format HTML --format JSON \
+  --out "$run/sca/dependency-check-report"
+
+# В учебном POM путь к отчётам задан относительно project.basedir.
+# Запускаем копию POM, чтобы не перезаписать Maven-отчёт из пункта 6.
+cp -- sca/pom.xml "$run/sca/pom.xml"
+maven_rc=0
+mvn -B -ntp -f "$run/sca/pom.xml" org.owasp:dependency-check-maven:13.0.0:check \
+  > "$run/maven.log" 2>&1 || maven_rc=$?
+if (( maven_rc != 0 )); then
+  if (( maven_rc == 1 )) && grep -Fq 'vulnerabilities that have a CVSS score greater than or equal to' "$run/maven.log"; then
+    echo 'Maven: сборка отклонена по порогу CVSS; проверяем полученный отчёт.'
+  else
+    tail -n 20 "$run/maven.log" >&2
+    fail "ошибка Maven, код $maven_rc"
+  fi
 fi
+[[ -s "$run/sca/maven-dependency-check-report/dependency-check-report.json" ]] ||
+  fail "нет нового JSON Maven: см. $run/maven.log и outputDirectory в sca/pom.xml"
 
-echo "[*] Tools check: docker OK"
+cp -- "$generator" "$run/sca/generate_unified_report.sh"
+(cd "$run" && bash sca/generate_unified_report.sh)
+out="$run/sca/unified-reports"
+for ext in json csv html; do
+  [[ -s "$out/unified-report.$ext" ]] || fail "нет сводного отчёта $ext"
+done
+python3 - "$out/unified-report.json" <<'PY'
+import json
+import sys
+from pathlib import Path
 
-echo
-echo "Build & run vulnerable-app (Docker)"
-if command -v docker-compose >/dev/null 2>&1; then
-  docker-compose -f "${ROOT_DIR}/docker-compose.yml" up -d --build
-else
-  docker compose -f "${ROOT_DIR}/docker-compose.yml" up -d --build
-fi
-echo "[+] vulnerable-app is up"
-
-echo
-echo "SAST with Semgrep"
-if command -v semgrep >/dev/null 2>&1; then
-  cd "${ROOT_DIR}"
-  echo "[*] Semgrep: custom rules only"
-  semgrep --config sast/semgrep-rules.yml \
-    --json \
-    --output sast/semgrep-report.json \
-    vulnerable-app/ || true
-  echo "[+] Semgrep report saved to sast/semgrep-report.json"
-else
-  echo "[-] Semgrep not found, skipping SAST"
-fi
-
-echo
-echo "SAST with Checkov (Dockerfile / IaC)"
-if command -v checkov >/dev/null 2>&1; then
-  cd "${ROOT_DIR}"
-  rm -rf "${ROOT_DIR}/sast/checkov-report.json"
-  checkov \
-    --framework dockerfile \
-    --file vulnerable-app/Dockerfile docker-compose.yml \
-    --output json \
-    --output-file-path "${ROOT_DIR}/sast/checkov-report.json" \
-    --soft-fail || true
-  echo "[+] Checkov report saved under sast/checkov-report.json/results_json.json"
-else
-  echo "[-] Checkov not found, skipping Docker/IaC SAST (pip install checkov)"
-fi
-
-echo
-echo "SCA with OWASP Dependency-Check (CLI)"
-if [ -x "${ROOT_DIR}/sca/dependency-check.sh" ]; then
-  cd "${ROOT_DIR}"
-  bash sca/dependency-check.sh
-else
-  echo "[-] sca/dependency-check.sh not found or not executable."
-fi
-
-echo
-echo "SCA with Maven Dependency-Check plugin"
-if command -v mvn >/dev/null 2>&1; then
-  cd "${ROOT_DIR}/sca"
-  mvn org.owasp:dependency-check-maven:check || true
-  echo "[+] Maven Dependency-Check (if DB ok) writes reports under sca/dependency-check-report or pom.xml outputDirectory"
-else
-  echo "[-] mvn not found, skipping Maven-based Dependency-Check"
-fi
-
-echo
-echo "Unified SAST/SCA Report Generation"
-if [ -x "${ROOT_DIR}/sca/generate_unified_report.sh" ]; then
-  bash "${ROOT_DIR}/sca/generate_unified_report.sh"
-else
-  echo "[-] generate_unified_report.sh not found or not executable"
-fi
-
-echo
-echo "lab07 scanning complete - positive"
-echo "Review:"
-echo "  - Semgrep SAST findings"
-echo "  - Checkov Docker/IaC findings"
-echo "  - OWASP Dependency-Check SCA findings (CLI + Maven)"
-echo "  - Unified reports in reports/ directory (CSV, HTML, JSON)"
-echo "  - Open CSV in Excel/LibreOffice and save as XLSX/ODT"
+r = json.loads(Path(sys.argv[1]).read_text())
+s, c = r["semgrep"], r["checkov"]["summary"]
+files = {Path(p).as_posix() for p in s["paths"]["scanned"]}
+if s["errors"] or not {"vulnerable-app/app.py", "vulnerable-app/config.yaml"} <= files:
+    sys.exit("Semgrep: ошибка или проверены не все файлы.")
+if c["resource_count"] != 1 or c["parsing_errors"] or c["skipped"] or not c["passed"]:
+    sys.exit("Checkov: Dockerfile не прошёл полную проверку.")
+counts = r["summary"]["findings_by_tool"]
+print("Сработки:", counts)
+if s["results"] or c["failed"] or counts["Semgrep"] or counts["Checkov"]:
+    sys.exit("В итоговом отчёте остались SAST-находки.")
+if not all(counts[t] > 0 for t in ("Dependency-Check CLI", "Dependency-Check Maven")):
+    sys.exit("Нет ожидаемых SCA-находок, проверь исходные отчёты.")
+PY
+printf 'Самопроверка пройдена. JSON, CSV и HTML: %s\n' "$out"
