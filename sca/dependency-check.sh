@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/sca/dependency-check-report"
 PROJECT_NAME="lab07-vulnerable-app"
-DATA_DIR="${HOME}/.dependency-check-data"
+DATA_DIR="${HOME}/.cache/appsec-lab07/dependency-check-13.0.0"
 
 mkdir -p "${OUT_DIR}"
 mkdir -p "${DATA_DIR}"

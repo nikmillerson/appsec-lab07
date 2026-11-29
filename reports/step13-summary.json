@@ -1,0 +1,21 @@
+{
+  "semgrep_files": [
+    "vulnerable-app/app.py",
+    "vulnerable-app/config.yaml"
+  ],
+  "semgrep_errors": 0,
+  "checkov": {
+    "passed": 70,
+    "failed": 0,
+    "skipped": 0,
+    "parsing_errors": 0,
+    "resource_count": 1,
+    "checkov_version": "3.4.5"
+  },
+  "findings_by_tool": {
+    "Semgrep": 0,
+    "Checkov": 0,
+    "Dependency-Check CLI": 78,
+    "Dependency-Check Maven": 63
+  }
+}
