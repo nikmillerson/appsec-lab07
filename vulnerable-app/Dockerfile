@@ -15,4 +15,9 @@ EXPOSE 8080
 
 ENV FLASK_ENV=development
 ENV DEBUG=true
+RUN groupadd --system app && useradd --system --gid app --no-create-home app
+USER app
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=2).close()"]
 CMD ["python", "app.py"]
